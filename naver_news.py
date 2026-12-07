@@ -13,7 +13,7 @@ api_key = os.getenv("OPENAI_API_KEY")
 client = OpenAI(api_key=api_key)
 
 # gpt-4.1-nano는 2026-10 지원 종료. 모델은 OPENAI_MODEL 환경변수로 바꿀 수 있다.
-OPENAI_MODEL = os.getenv("OPENAI_MODEL") or "gpt-6.1-luna"
+OPENAI_MODEL = os.getenv("OPENAI_MODEL") or "gpt-6-luna"
 # 최신 모델 중 temperature/max_tokens를 받지 않는 경우 자동으로 전환
 _legacy_params = True
 
