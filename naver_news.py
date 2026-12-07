@@ -5,12 +5,51 @@ from tqdm import tqdm
 import time
 import pandas as pd
 import random
-from openai import OpenAI
+from openai import OpenAI, BadRequestError, NotFoundError, AuthenticationError, PermissionDeniedError
 import os
 from rapidfuzz import fuzz
 
 api_key = os.getenv("OPENAI_API_KEY")
 client = OpenAI(api_key=api_key)
+
+# gpt-4.1-nano는 2026-10 지원 종료. 모델은 OPENAI_MODEL 환경변수로 바꿀 수 있다.
+OPENAI_MODEL = os.getenv("OPENAI_MODEL") or "gpt-6.1-luna"
+# 최신 모델 중 temperature/max_tokens를 받지 않는 경우 자동으로 전환
+_legacy_params = True
+
+
+def chat(system: str, user: str, max_tokens: int, temperature: float = 0) -> str:
+    """OpenAI 호출 공통 함수. 파라미터 비호환 시 max_completion_tokens 방식으로 재시도."""
+    global _legacy_params
+    messages = [{"role": "system", "content": system}, {"role": "user", "content": user}]
+    if _legacy_params:
+        try:
+            r = client.chat.completions.create(
+                model=OPENAI_MODEL, messages=messages,
+                temperature=temperature, max_tokens=max_tokens,
+            )
+            return (r.choices[0].message.content or "").strip()
+        except BadRequestError as e:
+            msg = str(e)
+            if "max_tokens" not in msg and "temperature" not in msg:
+                raise
+            print(f"파라미터 비호환 → max_completion_tokens 방식으로 전환: {msg[:150]}")
+            _legacy_params = False
+    # 추론형 모델은 내부 추론 토큰도 한도에 포함되므로 여유를 둔다
+    r = client.chat.completions.create(
+        model=OPENAI_MODEL, messages=messages,
+        max_completion_tokens=max_tokens + 2000,
+    )
+    return (r.choices[0].message.content or "").strip()
+
+
+def check_openai_model() -> None:
+    """시작 시 모델 사용 가능 여부 확인. 실패하면 예외로 워크플로를 실패 처리한다."""
+    try:
+        chat("테스트", "OK라고만 답하세요.", max_tokens=5)
+        print(f"OpenAI 모델 확인 완료: {OPENAI_MODEL}")
+    except (NotFoundError, AuthenticationError, PermissionDeniedError) as e:
+        raise SystemExit(f"OpenAI 모델/키 사용 불가 ({OPENAI_MODEL}): {e}")
 
 MOBILE_NEWS_PREFIX = "https://n.news.naver.com/mnews/article/"
 
@@ -171,16 +210,8 @@ def is_related_to_semiconductor(title: str, content_snippet: str) -> bool:
         f"본문 앞부분: {content_snippet[:400]}"
     )
     try:
-        response = client.chat.completions.create(
-            model="gpt-4.1-nano",
-            messages=[
-                {"role": "system", "content": "반도체 산업 관련성 판단기. YES 또는 NO만 출력."},
-                {"role": "user", "content": prompt}
-            ],
-            temperature=0,
-            max_tokens=5,
-        )
-        return response.choices[0].message.content.strip().upper() == "YES"
+        answer = chat("반도체 산업 관련성 판단기. YES 또는 NO만 출력.", prompt, max_tokens=5, temperature=0)
+        return answer.upper() == "YES"
     except Exception as e:
         print(f"관련성 판단 오류: {e}")
         return False
@@ -195,16 +226,7 @@ def get_related_keyword(title: str, keywords: list[str]) -> str | None:
         f"키워드 목록:\n" + "\n".join(keywords)
     )
     try:
-        response = client.chat.completions.create(
-            model="gpt-4.1-nano",
-            messages=[
-                {"role": "system", "content": "키워드 분류기. 키워드 하나 또는 '관련 없음'만 출력."},
-                {"role": "user", "content": prompt}
-            ],
-            temperature=0,
-            max_tokens=20,
-        )
-        answer = response.choices[0].message.content.strip()
+        answer = chat("키워드 분류기. 키워드 하나 또는 '관련 없음'만 출력.", prompt, max_tokens=20, temperature=0)
         return None if answer == "관련 없음" else answer
     except Exception as e:
         print(f"키워드 분류 오류: {e}")
@@ -239,16 +261,7 @@ def score_importance(title: str, content_snippet: str) -> int:
         "숫자 1, 2, 3 중 하나만 출력하세요."
     )
     try:
-        response = client.chat.completions.create(
-            model="gpt-4.1-nano",
-            messages=[
-                {"role": "system", "content": "뉴스 중요도 평가기. 1, 2, 3 중 하나만 출력."},
-                {"role": "user", "content": prompt}
-            ],
-            temperature=0,
-            max_tokens=2,
-        )
-        answer = response.choices[0].message.content.strip()
+        answer = chat("뉴스 중요도 평가기. 1, 2, 3 중 하나만 출력.", prompt, max_tokens=2, temperature=0)
         score = int(answer) if answer in ("1", "2", "3") else 1
         return score
     except Exception as e:
@@ -259,16 +272,11 @@ def score_importance(title: str, content_snippet: str) -> int:
 def summarize_content(text: str) -> str:
     """기사 본문을 400자 이내로 요약."""
     try:
-        response = client.chat.completions.create(
-            model="gpt-4.1-nano",
-            messages=[
-                {"role": "system", "content": "뉴스 기사 요약기."},
-                {"role": "user", "content": f"다음 기사를 400자 이내로 요약해주세요:\n\n{text[:3000]}"}
-            ],
-            temperature=0.5,
-            max_tokens=1200,
+        return chat(
+            "뉴스 기사 요약기.",
+            f"다음 기사를 400자 이내로 요약해주세요:\n\n{text[:3000]}",
+            max_tokens=1200, temperature=0.5,
         )
-        return response.choices[0].message.content.strip()
     except Exception as e:
         print(f"요약 오류: {e}")
         return "요약 실패"
@@ -336,6 +344,7 @@ def archive_old_data(file_name: str) -> None:
 # ====== 메인 ======
 
 def main():
+    check_openai_model()
     _warm_up_session()
 
     file_name = "Total_Filtered_No_Comment.csv"
